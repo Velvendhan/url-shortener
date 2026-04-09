@@ -1,0 +1,135 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  URL Shortener Service — application.yml
+#  Profiles: default (local), docker (docker-compose)
+# ═══════════════════════════════════════════════════════════════════════════
+
+spring:
+  application:
+    name: url-shortener
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  datasource:
+    url:      jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:urlshortener}
+    username: ${DB_USER:urluser}
+    password: ${DB_PASSWORD:urlpassword}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      pool-name:            HikariPool-UrlShortener
+      maximum-pool-size:    20
+      minimum-idle:         5
+      idle-timeout:         30000
+      connection-timeout:   5000
+      max-lifetime:         1800000
+      leak-detection-threshold: 60000
+
+  # ── JPA / Hibernate ────────────────────────────────────────────────────────
+  jpa:
+    hibernate:
+      ddl-auto: update          # use 'validate' + Flyway in production
+    show-sql: false
+    open-in-view: false
+    properties:
+      hibernate:
+        dialect:                       org.hibernate.dialect.PostgreSQLDialect
+        format_sql:                    true
+        jdbc:
+          batch_size:                  50
+          order_inserts:               true
+          order_updates:               true
+        cache:
+          use_second_level_cache:      false
+
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  data:
+    redis:
+      host:     ${REDIS_HOST:localhost}
+      port:     ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      lettuce:
+        pool:
+          max-active:  20
+          max-idle:    10
+          min-idle:    2
+          max-wait:    2000ms
+
+  # ── Kafka ──────────────────────────────────────────────────────────────────
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id:         url-shortener-analytics
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer:   org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: com.urlshortener.kafka
+    producer:
+      key-serializer:   org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+
+  # ── Jackson ────────────────────────────────────────────────────────────────
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    deserialization:
+      fail-on-unknown-properties: false
+
+# ── Server ─────────────────────────────────────────────────────────────────────
+server:
+  port: 8080
+  tomcat:
+    threads:
+      max:   200
+      min-spare: 20
+    accept-count: 100
+    connection-timeout: 5000
+  compression:
+    enabled: true
+    mime-types: application/json
+
+# ── Actuator / Prometheus ──────────────────────────────────────────────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+    tags:
+      application: url-shortener
+
+# ── Application-specific ──────────────────────────────────────────────────────
+app:
+  # Base URL used to build the short URL in the response
+  base-url: ${BASE_URL:http://localhost:8080}
+
+  cache:
+    default-ttl-seconds: 86400       # 24 hours
+
+  kafka:
+    topic:
+      click-events:       click-events
+      partitions:         6
+      replication-factor: 1           # set to 3 in production (1 per broker)
+    consumer:
+      concurrency: 3                  # matches partition count / brokers
+
+  rate-limit:
+    capacity:        100              # token bucket capacity per IP
+    refill-tokens:   100
+    refill-seconds:  60               # 100 req / 60 s per IP
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging:
+  level:
+    root:                         INFO
+    com.urlshortener:             DEBUG
+    org.springframework.kafka:    WARN
+    org.hibernate.SQL:            WARN
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n"

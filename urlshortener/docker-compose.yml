@@ -1,0 +1,197 @@
+version: '3.9'
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  URL Shortener — Full Stack Docker Compose
+#
+#  Services:
+#   postgres    — PostgreSQL 16
+#   redis       — Redis 7 (caching + rate limiting)
+#   zookeeper   — Kafka coordination
+#   kafka       — Apache Kafka (event streaming)
+#   app         — Spring Boot application
+#   prometheus  — Metrics scraping (bonus)
+#   grafana     — Metrics dashboards (bonus)
+# ═══════════════════════════════════════════════════════════════════════════
+
+networks:
+  urlshortener-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:
+  kafka-data:
+  prometheus-data:
+  grafana-data:
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: urlshortener-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       urlshortener
+      POSTGRES_USER:     urluser
+      POSTGRES_PASSWORD: urlpassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test:     ["CMD-SHELL", "pg_isready -U urluser -d urlshortener"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+    networks:
+      - urlshortener-net
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: urlshortener-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --save 60 1
+      --loglevel warning
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test:     ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+    networks:
+      - urlshortener-net
+
+  # ── Zookeeper ───────────────────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: urlshortener-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME:   2000
+    ports:
+      - "2181:2181"
+    networks:
+      - urlshortener-net
+
+  # ── Kafka ───────────────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: urlshortener-kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_started
+    ports:
+      - "9092:9092"
+      - "9101:9101"     # JMX metrics
+    environment:
+      KAFKA_BROKER_ID:                        1
+      KAFKA_ZOOKEEPER_CONNECT:                zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP:   PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS:             PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_CONFLUENT_LICENSE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CONFLUENT_BALANCER_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR:    1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_JMX_PORT:                         9101
+      KAFKA_JMX_HOSTNAME:                     localhost
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE:        'true'
+      KAFKA_LOG_RETENTION_HOURS:              168
+      KAFKA_LOG_SEGMENT_BYTES:                1073741824
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: >
+        kafka-broker-api-versions
+        --bootstrap-server kafka:29092
+        > /dev/null 2>&1
+      interval: 30s
+      timeout:  10s
+      retries:  5
+    networks:
+      - urlshortener-net
+
+  # ── Spring Boot Application ─────────────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: urlshortener:latest
+    container_name: urlshortener-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE:      docker
+      SPRING_DATASOURCE_URL:       jdbc:postgresql://postgres:5432/urlshortener
+      SPRING_DATASOURCE_USERNAME:  urluser
+      SPRING_DATASOURCE_PASSWORD:  urlpassword
+      SPRING_DATA_REDIS_HOST:      redis
+      SPRING_DATA_REDIS_PORT:      6379
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      BASE_URL:                    http://localhost:8080
+      JAVA_OPTS:                   "-Xms256m -Xmx512m -XX:+UseG1GC"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/actuator/health || exit 1"]
+      interval: 30s
+      timeout:  10s
+      retries:  5
+      start_period: 60s
+    networks:
+      - urlshortener-net
+
+  # ── Prometheus (bonus) ──────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.50.0
+    container_name: urlshortener-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--web.enable-lifecycle'
+    networks:
+      - urlshortener-net
+
+  # ── Grafana (bonus) ─────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.3.0
+    container_name: urlshortener-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP:     'false'
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+    networks:
+      - urlshortener-net
